@@ -1,0 +1,1382 @@
+#!/usr/bin/env python3
+# Nmag beta: levantamento de informações de redes locais.
+#
+# Uso:
+#   nmag            abre o menu interativo
+#   nmag --logo     mostra somente a logo
+#   nmag --ajuda    lista o que a ferramenta faz
+#
+# Use somente em redes que você administra ou em que tem autorização.
+# A ferramenta não invade redes, não quebra senhas e não se conecta a redes.
+# Não coleta nem exibe senhas de Wi-Fi.
+
+import concurrent.futures as cf
+import datetime
+import errno
+import ipaddress
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+
+VERSAO = "2.4.0"
+
+# Logo gerada a partir da imagem enviada (pinguim em tinta preta e cinza).
+LOGO = [linha.rstrip() for linha in r"""                      .:----:.
+                     -=+++++=---:
+                   .=+*##*++=-::.
+                  :=++*****+=-
+                 --=++*******=-
+                -=+*+******##*=-.
+              .--+###********+=--.
+             .---=++********++=---:
+        ..::-:=++***************++=-:::..
+       :::::.+#%@@@@@@@#%%#%%@@@%%##-.::::
+        .:. *##%@@@@@%#++*#@@@@@@@###-.::
+         : =**#%%%%%%-...:.*%%%%%%%**+. :       +:
+        :  =++*%%%%%%#*****#%%%%%%#+++: ..      -
+       :   --==+*##%%%@@@@@%##**+====-.  :     :-
+      ..    :::-+#%%%%#####%%%@%*-:::.    :    -.
+    .-=-::....+@@%#*#*+=*++##*#%@@*::.:----=:  -
+  .=+*+==++===++**##*#**#**#*##+*++==+=====+*+=:
+  :=**+==++=++++++#%#%####*%%%#+++****++===+#*+-
+  .=++=====+++++*+*##+*#**#+##******#**+===++=:.
+  .=++====++++#**+****#**##*+*#+*****+++====+=-
+   -=+====++*##%#%++###*#####+*#****++++======-
+   ---====++*###*++#########***+*****++++===--:
+    ..-==+++++*****#%####***+**+*****#*++==-
+     .-=+*++++*****+#%%%++**#**********+====
+     :-=+**+********++%%#%%###**####***++==-.
+     --=+*%%%%@@%%%%*+++####**#%%%%%%%%%#*+=:
+     .-*#####%%%%####********####%%%%%####*+
+     =#######%%%%###***********###%%%######*-
+     *#%#######**********************#####%#=
+       .:---==+++****************+++==---.""".strip("\n").splitlines()]
+
+# Nome da ferramenta em arte ASCII.
+NOME = [linha.rstrip() for linha in r""" _  _ __  __   _   ___
+| \| |  \/  | /_\ / __|
+| .` | |\/| |/ _ \ (_ |
+|_|\_|_|  |_/_/ \_\___|""".strip("\n").splitlines()]
+
+CGNAT = ipaddress.ip_network("100.64.0.0/10")
+MAX_ENDERECOS = 1024
+TOP_PORTAS_REL = 100
+TOP_PORTAS_DET = 1000
+
+PORTAS_SONDA = (80, 443, 22, 445)
+PORTAS_NATIVAS = (
+    21, 22, 23, 25, 53, 80, 110, 111, 135, 139, 143, 443, 445, 548, 554,
+    587, 631, 993, 995, 1433, 1521, 1723, 1883, 3306, 3389, 5000, 5001,
+    5060, 5432, 5555, 5900, 5985, 6379, 8000, 8008, 8080, 8081, 8443,
+    8888, 9000, 9100, 62078,
+)
+PORTAS_HTTP = (80, 8000, 8008, 8080, 8081, 8888)
+PORTAS_TEXTO = (21, 22, 25, 110, 143)
+
+NOMES_EXTRAS = {1883: "mqtt", 5555: "adb", 8008: "http-alt",
+                9100: "jetdirect", 62078: "iphone-sync"}
+
+ESTADOS = {"open": "aberta", "closed": "fechada", "filtered": "filtrada",
+           "open|filtered": "aberta/filtrada",
+           "closed|filtered": "fechada/filtrada"}
+ESTADOS_PLURAL = {"open": "abertas", "closed": "fechadas",
+                  "filtered": "filtradas"}
+
+AVISOS = {
+    21: "FTP envia senhas em texto puro",
+    23: "Telnet envia tudo em texto puro",
+    445: "SMB exposto na rede",
+    3389: "RDP exposto na rede",
+    5555: "ADB (depuração Android) ativo",
+    5900: "VNC exposto na rede",
+}
+
+# Prefixos MAC (OUI) de fabricantes conhecidos, sem depender de arquivos externos.
+OUI_EMBUTIDOS = {
+    "525400": "QEMU (máquina virtual)",
+    "080027": "VirtualBox (máquina virtual)",
+    "000c29": "VMware (máquina virtual)",
+    "005056": "VMware (máquina virtual)",
+    "b827eb": "Raspberry Pi Foundation",
+    "dca632": "Raspberry Pi",
+    "3c22fb": "Apple",
+    "a483e7": "Apple",
+    "f01898": "Apple",
+    "240ac4": "Espressif (IoT)",
+    "30aea4": "Espressif (IoT)",
+    "00e04c": "Realtek",
+    "001422": "Dell",
+    "0050f2": "Microsoft",
+}
+
+NMCLI_WIFI = "IN-USE,BSSID,SSID,MODE,CHAN,FREQ,RATE,SIGNAL,SECURITY"
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+SEGURANCA_IWD = {"psk": "WPA/WPA2 PSK", "sae": "WPA3 SAE", "open": "aberta",
+                 "8021x": "802.1X", "wep": "WEP"}
+
+MENU = [
+    ("1", "Dispositivos conectados na rede", "ativo"),
+    ("2", "Detalhar um dispositivo (portas e serviços)", "ativo"),
+    ("3", "Informações da minha conexão", "ativo"),
+    ("4", "Redes Wi-Fi visíveis (varredura de rádio)", "ativo"),
+    ("5", "Relatório completo em arquivo", "ativo"),
+    ("6", "Trocar a faixa analisada (CIDR ou intervalo)", "config"),
+    ("7", "Ficha completa da rede conectada", "ativo"),
+    ("0", "Sair", ""),
+]
+
+USA_COR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+BRANCO = "\033[38;2;255;255;255m" if USA_COR else ""
+RESET = "\033[0m" if USA_COR else ""
+
+
+def mostrar_logo():
+    print()
+    for linha in LOGO:
+        print(BRANCO + "  " + linha + RESET)
+    print()
+    for linha in NOME:
+        print(BRANCO + "  " + linha + RESET)
+    print("  Nmag beta v" + VERSAO + "  -  levantamento de redes locais")
+    print()
+
+
+def mostrar(linhas):
+    for linha in linhas:
+        print(linha)
+
+
+# ---------------------------------------------------------------- execução
+
+def rodar(comando, limite=600):
+    try:
+        r = subprocess.run(comando, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=limite)
+        return r.returncode, r.stdout, r.stderr
+    except subprocess.TimeoutExpired:
+        return -1, "", "tempo esgotado"
+    except OSError as erro:
+        return -1, "", str(erro)
+
+
+def executar(comando, limite=10):
+    codigo, saida, _ = rodar(comando, limite)
+    return saida if codigo == 0 else ""
+
+
+def executar_root(comando, estado, limite=600):
+    """Roda o comando com sudo quando o usuário autorizou e não é root."""
+    if os.geteuid() != 0 and estado.get("sudo"):
+        comando = ["sudo", "-p", "  Senha de administrador: "] + comando
+    return rodar(comando, limite)
+
+
+def ler_arquivo(caminho):
+    try:
+        with open(caminho, encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def privilegiado(estado):
+    return os.geteuid() == 0 or bool(estado.get("sudo"))
+
+
+def pedir_sudo(estado):
+    """Pergunta uma única vez se pode usar sudo para o que exige root."""
+    if estado.get("sudo") is None:
+        if os.geteuid() == 0:
+            estado["sudo"] = True
+        elif not shutil.which("sudo"):
+            estado["sudo"] = False
+        else:
+            resposta = input("  Permitir sudo para o que exige root "
+                             "(detecção de SO, varredura SYN e Wi-Fi)? [s/N] ")
+            estado["sudo"] = resposta.strip().lower() in ("s", "sim")
+    return estado["sudo"]
+
+
+def versao_nmap():
+    m = re.search(r"Nmap version (\S+)", executar(["nmap", "--version"]))
+    return m.group(1) if m else None
+
+
+# ---------------------------------------------------------------- conexão local
+
+def ler_sysfs(iface, nome):
+    return ler_arquivo("/sys/class/net/%s/%s" % (iface, nome))
+
+
+def ip_de_saida():
+    """IP local usado para sair na rede. Nenhum pacote é enviado."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("10.255.255.255", 1))
+            return s.getsockname()[0]
+    except OSError:
+        return None
+
+
+def dns_do_sistema():
+    servidores = []
+    for linha in (ler_arquivo("/etc/resolv.conf") or "").splitlines():
+        partes = linha.split()
+        if len(partes) >= 2 and partes[0] == "nameserver":
+            servidores.append(partes[1])
+    return servidores[:3]
+
+
+def rede_local():
+    info = {"iface": None, "ip": None, "cidr": None, "gateway": None,
+            "mac": None, "mtu": None, "wifi": False, "dhcp": [],
+            "dns": dns_do_sistema()}
+    m = re.search(r"default via (\S+) dev (\S+)",
+                  executar(["ip", "-o", "-4", "route", "show", "default"]))
+    if m:
+        info["gateway"], info["iface"] = m.group(1), m.group(2)
+    else:
+        for linha in executar(["ip", "-o", "-4", "addr", "show"]).splitlines():
+            partes = linha.split()
+            if len(partes) > 3 and partes[1] != "lo":
+                info["iface"] = partes[1].rstrip(":")
+                break
+    iface = info["iface"]
+    if iface:
+        m = re.search(r"inet (\d+\.\d+\.\d+\.\d+/\d+)",
+                      executar(["ip", "-o", "-4", "addr", "show", "dev", iface]))
+        if m:
+            info["cidr"] = m.group(1)
+            info["ip"] = m.group(1).split("/")[0]
+        info["mac"] = ler_sysfs(iface, "address")
+        info["mtu"] = ler_sysfs(iface, "mtu")
+        info["wifi"] = (os.path.isdir("/sys/class/net/%s/wireless" % iface)
+                        or os.path.isdir("/sys/class/net/%s/phy80211" % iface))
+        if shutil.which("nmcli"):
+            for linha in executar(["nmcli", "-t", "device", "show", iface]).splitlines():
+                if linha.startswith("DHCP4.OPTION"):
+                    info["dhcp"].append(linha.split(":", 1)[1])
+    if info["cidr"] is None:
+        ip = ip_de_saida()
+        if ip:
+            info["ip"], info["cidr"] = ip, ip + "/24"
+    return info
+
+
+def alvo_da_rede(info):
+    """Faixa padrão: a rede local; se for maior que /22, usa o /24 do IP."""
+    interface = ipaddress.ip_interface(info["cidr"])
+    rede = interface.network
+    if rede.prefixlen < 22:
+        rede = ipaddress.ip_network("%s/24" % interface.ip, strict=False)
+    return [str(rede)]
+
+
+# ---------------------------------------------------------------- Wi-Fi
+
+def dividir_nmcli(linha):
+    """Separa a saída terse do nmcli, tratando campos escapados."""
+    campos, atual, i = [], "", 0
+    while i < len(linha):
+        c = linha[i]
+        if c == "\\" and i + 1 < len(linha):
+            atual += linha[i + 1]
+            i += 2
+            continue
+        if c == ":":
+            campos.append(atual)
+            atual = ""
+        else:
+            atual += c
+        i += 1
+    campos.append(atual)
+    return campos
+
+
+def numero(texto):
+    m = re.search(r"-?\d+", texto or "")
+    return int(m.group(0)) if m else None
+
+
+def faixa_de_freq(mhz):
+    if mhz is None:
+        return "-"
+    if mhz < 3000:
+        return "2,4 GHz"
+    if mhz < 5925:
+        return "5 GHz"
+    return "6 GHz"
+
+
+def canal_de_freq(mhz):
+    if mhz is None:
+        return "-"
+    if mhz == 2484:
+        return "14"
+    if 2412 <= mhz <= 2472:
+        return str((mhz - 2407) // 5)
+    if 5000 <= mhz <= 5900:
+        return str((mhz - 5000) // 5)
+    if 5955 <= mhz <= 7115:
+        return str((mhz - 5950) // 5)
+    return "-"
+
+
+def formatar_sinal(sinal):
+    if sinal is None:
+        return "-"
+    return "%d dBm" % sinal if sinal < 0 else "%d%%" % sinal
+
+
+def redes_nmcli(saida):
+    redes = []
+    for linha in saida.splitlines():
+        c = dividir_nmcli(linha)
+        if len(c) < 9:
+            continue
+        freq = numero(c[5])
+        redes.append({
+            "em_uso": c[0].strip() == "*",
+            "bssid": c[1].lower(),
+            "ssid": c[2],
+            "canal": c[4] or canal_de_freq(freq),
+            "freq": freq,
+            "taxa": c[6],
+            "sinal": numero(c[7]),
+            "seguranca": "aberta" if c[8] in ("", "--") else c[8],
+        })
+    return redes
+
+
+def wifi_iw_link(iface):
+    """Rede Wi-Fi à qual o computador está associado (não exige root)."""
+    saida = executar(["iw", "dev", iface, "link"])
+    if not saida or "Not connected" in saida:
+        return None
+    bssid = re.search(r"Connected to ([0-9a-fA-F:]{17})", saida)
+    ssid = re.search(r"SSID: (.*)", saida)
+    freq_txt = re.search(r"freq: (\S+)", saida)
+    sinal_txt = re.search(r"signal: (\S+)", saida)
+    taxa = re.search(r"tx bitrate: (.+)", saida)
+    freq = numero(freq_txt.group(1)) if freq_txt else None
+    return {
+        "em_uso": True,
+        "bssid": bssid.group(1).lower() if bssid else "-",
+        "ssid": ssid.group(1).strip() if ssid else "-",
+        "canal": canal_de_freq(freq),
+        "freq": freq,
+        "taxa": taxa.group(1).strip() if taxa else "-",
+        "sinal": numero(sinal_txt.group(1)) if sinal_txt else None,
+        "seguranca": "-",
+    }
+
+
+def redes_iw_scan(saida):
+    redes, atual = [], None
+    for linha in saida.splitlines():
+        s = linha.strip()
+        if linha.startswith("BSS "):
+            if atual is not None:
+                redes.append(atual)
+            atual = {"em_uso": "associated" in linha,
+                     "bssid": linha[4:].split("(")[0].strip().lower(),
+                     "ssid": "", "freq": None, "sinal": None, "taxa": "-",
+                     "privacidade": False, "rsn": False, "wpa": False,
+                     "sae": False}
+        elif atual is not None:
+            if s.startswith("freq:"):
+                atual["freq"] = numero(s)
+            elif s.startswith("signal:"):
+                atual["sinal"] = numero(s)
+            elif s.startswith("SSID:"):
+                atual["ssid"] = s[5:].strip()
+            elif s.startswith("capability:") and "Privacy" in s:
+                atual["privacidade"] = True
+            elif s.startswith("RSN:"):
+                atual["rsn"] = True
+            elif s.startswith("WPA:"):
+                atual["wpa"] = True
+            elif "SAE" in s:
+                atual["sae"] = True
+    if atual is not None:
+        redes.append(atual)
+    for r in redes:
+        if r["sae"]:
+            r["seguranca"] = "WPA2/WPA3"
+        elif r["rsn"]:
+            r["seguranca"] = "WPA2"
+        elif r["wpa"]:
+            r["seguranca"] = "WPA"
+        elif r["privacidade"]:
+            r["seguranca"] = "WEP"
+        else:
+            r["seguranca"] = "aberta"
+        r["canal"] = canal_de_freq(r["freq"])
+    return redes
+
+
+def dados_wifi(info):
+    """Rede Wi-Fi conectada: pelo nmcli, pelo iwd ou pelo iw link."""
+    if not info["wifi"] or not info["iface"]:
+        return None
+    if shutil.which("nmcli"):
+        codigo, saida, _ = rodar(["nmcli", "-t", "-f", NMCLI_WIFI,
+                                  "dev", "wifi", "list", "--rescan", "no"])
+        if codigo == 0:
+            for r in redes_nmcli(saida):
+                if r["em_uso"]:
+                    return r
+    if shutil.which("iwctl"):
+        codigo, saida, _ = rodar(["iwctl", "station", info["iface"],
+                                  "get-networks"], 30)
+        if codigo == 0:
+            for r in redes_iwctl(saida):
+                if r["em_uso"]:
+                    return r
+    return wifi_iw_link(info["iface"])
+
+
+def limpar_ansi(texto):
+    return ANSI_RE.sub("", texto or "")
+
+
+def primeira_linha(texto):
+    linhas = [linha.strip() for linha in limpar_ansi(texto).splitlines()
+              if linha.strip()]
+    return linhas[0] if linhas else "sem detalhes"
+
+
+def interfaces_wifi():
+    """Nomes das interfaces Wi-Fi: pelo sysfs, pelo iwd ou pelo iw."""
+    nomes = []
+    try:
+        for nome in sorted(os.listdir("/sys/class/net")):
+            if (os.path.isdir("/sys/class/net/%s/wireless" % nome)
+                    or os.path.isdir("/sys/class/net/%s/phy80211" % nome)):
+                nomes.append(nome)
+    except OSError:
+        pass
+    if not nomes and shutil.which("iwctl"):
+        saida = limpar_ansi(executar(["iwctl", "device", "list"]))
+        for linha in saida.splitlines():
+            partes = linha.split()
+            if len(partes) >= 2 and re.match(
+                    r"^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$", partes[1]):
+                nomes.append(partes[0])
+    if not nomes and shutil.which("iw"):
+        for linha in executar(["iw", "dev"]).splitlines():
+            if linha.strip().startswith("Interface "):
+                nomes.append(linha.split()[1])
+    return nomes
+
+
+def redes_iwctl(saida):
+    """Lê a tabela de 'iwctl station <iface> get-networks' (sem BSSID nem canal)."""
+    redes = []
+    for linha in limpar_ansi(saida).splitlines():
+        m = re.match(r"^\s*(>?)\s*(\S.*?)\s{2,}(\S+)\s+(\*+)\s*$", linha)
+        if m:
+            marca, ssid, seguranca, estrelas = m.groups()
+            redes.append({"em_uso": marca == ">", "bssid": "-",
+                          "ssid": ssid.strip(), "canal": "-", "freq": None,
+                          "taxa": "-", "sinal": len(estrelas),
+                          "sinal_txt": estrelas,
+                          "seguranca": SEGURANCA_IWD.get(seguranca.lower(),
+                                                         seguranca)})
+    return redes
+
+
+def varredura_iwd(estado, iface):
+    """Nova busca no iwd e leitura da lista. Devolve (redes, erro)."""
+    codigo, saida, erro = rodar(["iwctl", "station", iface, "scan"], 40)
+    if codigo != 0 and os.geteuid() != 0 and pedir_sudo(estado):
+        codigo, saida, erro = executar_root(
+            ["iwctl", "station", iface, "scan"], estado, 40)
+    if codigo != 0:
+        return None, "iwd (%s): %s" % (iface, primeira_linha(erro or saida))
+    time.sleep(3)
+    codigo, saida, erro = rodar(["iwctl", "station", iface, "get-networks"], 30)
+    if codigo != 0:
+        return None, "iwd (%s): %s" % (iface, primeira_linha(erro or saida))
+    redes = redes_iwctl(saida)
+    if not redes and "no networks" not in limpar_ansi(saida).lower():
+        return None, "iwd (%s): saída não reconhecida: %s" % (iface, primeira_linha(saida))
+    return redes, ""
+
+
+def varredura_iw(estado, iface):
+    """Varredura pelo iw, que exige root. Devolve (redes, erro)."""
+    if os.geteuid() != 0:
+        pedir_sudo(estado)
+    codigo, saida, erro = executar_root(["iw", "dev", iface, "scan"], estado, 60)
+    if codigo != 0:
+        dica = "" if privilegiado(estado) else " (precisa de sudo)"
+        return None, "iw (%s): %s%s" % (iface, primeira_linha(erro or saida), dica)
+    return redes_iw_scan(saida), ""
+
+
+def listar_wifi(estado, ifaces):
+    """Tenta nmcli, depois iwd e depois iw. Devolve (fonte, redes, diagnóstico)."""
+    diagnostico = []
+    if shutil.which("nmcli"):
+        for extra in (["--rescan", "yes"], ["--rescan", "no"]):
+            codigo, saida, erro = rodar(["nmcli", "-t", "-f", NMCLI_WIFI,
+                                         "dev", "wifi", "list"] + extra, 40)
+            if codigo == 0:
+                return "nmcli", redes_nmcli(saida), []
+        diagnostico.append("nmcli: " + primeira_linha(erro or saida))
+    for iface in ifaces:
+        if shutil.which("iwctl"):
+            redes, erro = varredura_iwd(estado, iface)
+            if redes is not None:
+                return "iwd (%s)" % iface, redes, []
+            diagnostico.append(erro)
+        if shutil.which("iw"):
+            redes, erro = varredura_iw(estado, iface)
+            if redes is not None:
+                return "iw (%s)" % iface, redes, []
+            diagnostico.append(erro)
+    return None, [], diagnostico
+
+
+def medir_latencia(alvo):
+    if not alvo or not shutil.which("ping"):
+        return None
+    saida = executar(["ping", "-c", "3", "-W", "1", alvo], 20)
+    m = re.search(r"= [\d.]+/([\d.]+)/", saida)
+    return float(m.group(1)) if m else None
+
+
+# ---------------------------------------------------------------- alvos
+
+def eh_privado(endereco):
+    rede = ipaddress.ip_network(endereco, strict=False)
+    return rede.is_private or rede.subnet_of(CGNAT)
+
+
+def expandir_alvo(texto):
+    """Devolve (alvos, quantidade de endereços) para um item digitado."""
+    if "/" in texto:
+        rede = ipaddress.ip_network(texto, strict=False)
+        if rede.version != 4:
+            raise ValueError("apenas IPv4")
+        return [str(rede)], rede.num_addresses
+    m = re.match(r"^(\d+\.\d+\.\d+\.\d+)-(\S+)$", texto)
+    if m:
+        inicio = ipaddress.IPv4Address(m.group(1))
+        fim_txt = m.group(2)
+        if "." in fim_txt:
+            fim = ipaddress.IPv4Address(fim_txt)
+        else:
+            base = m.group(1).rsplit(".", 1)[0]
+            fim = ipaddress.IPv4Address(base + "." + fim_txt)
+        if fim < inicio:
+            raise ValueError("intervalo invertido: " + texto)
+        total = int(fim) - int(inicio) + 1
+        if total > MAX_ENDERECOS:
+            raise ValueError("intervalo maior que %d endereços" % MAX_ENDERECOS)
+        lista = [str(ipaddress.IPv4Address(i))
+                 for i in range(int(inicio), int(fim) + 1)]
+        return lista, total
+    try:
+        return [str(ipaddress.IPv4Address(texto))], 1
+    except ValueError:
+        pass
+    try:
+        return [socket.gethostbyname(texto)], 1
+    except OSError:
+        raise ValueError("não consegui resolver " + texto)
+
+
+def parse_alvos(texto):
+    itens = [i for i in re.split(r"[\s,]+", texto.strip()) if i]
+    if not itens:
+        raise ValueError("informe ao menos um alvo")
+    alvos, total = [], 0
+    for item in itens:
+        lista, qtd = expandir_alvo(item)
+        if not all(eh_privado(a) for a in lista):
+            raise ValueError("apenas faixas privadas (10.x, 172.16-31.x, 192.168.x)")
+        alvos.extend(lista)
+        total += qtd
+    if total > MAX_ENDERECOS:
+        raise ValueError("no máximo %d endereços por varredura" % MAX_ENDERECOS)
+    return alvos, total
+
+
+def enderecos_de(alvos):
+    enderecos = []
+    for a in alvos:
+        if "/" in a:
+            rede = ipaddress.ip_network(a, strict=False)
+            fonte = rede.hosts() if rede.prefixlen < 31 else rede
+            enderecos.extend(str(h) for h in fonte)
+        else:
+            enderecos.append(a)
+    return enderecos
+
+
+def resumo_alvos(alvos):
+    if len(alvos) <= 2:
+        return ", ".join(alvos)
+    return "%s e mais %d" % (", ".join(alvos[:2]), len(alvos) - 2)
+
+
+# ---------------------------------------------------------------- varredura nativa
+
+def novo_dispositivo(ip):
+    return {"ip": ip, "mac": "", "fabricante": "", "dns": "", "netbios": "",
+            "latencia": None, "portas": [], "extraports": {}, "os": [],
+            "proprio": False}
+
+
+def sondar_host(ip):
+    """Tenta algumas portas TCP. Resposta ou recusa indicam host ativo."""
+    for porta in PORTAS_SONDA:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.settimeout(0.4)
+                if s.connect_ex((ip, porta)) in (0, errno.ECONNREFUSED):
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def tabela_arp():
+    """Entradas ARP completas do kernel no formato {ip: mac}."""
+    entradas = {}
+    try:
+        with open("/proc/net/arp") as f:
+            next(f, None)
+            for linha in f:
+                partes = linha.split()
+                if len(partes) < 6:
+                    continue
+                ip, flags, mac = partes[0], partes[2], partes[3].lower()
+                if (int(flags, 16) & 0x2) and mac != "00:00:00:00:00:00":
+                    entradas[ip] = mac
+    except (OSError, ValueError):
+        pass
+    return entradas
+
+
+def nome_dns(ip):
+    try:
+        return socket.gethostbyaddr(ip)[0]
+    except (OSError, UnicodeError):
+        return ""
+
+
+def _pular_nome(dados, pos):
+    """Avança um nome DNS/NetBIOS, com ou sem ponteiro de compressão."""
+    while True:
+        tamanho = dados[pos]
+        if (tamanho & 0xC0) == 0xC0:
+            return pos + 2
+        if tamanho == 0:
+            return pos + 1
+        pos += tamanho + 1
+
+
+def _ler_nbstat(dados):
+    pos = 12
+    for _ in range(int.from_bytes(dados[4:6], "big")):
+        pos = _pular_nome(dados, pos) + 4
+    if int.from_bytes(dados[6:8], "big") < 1:
+        return ""
+    pos = _pular_nome(dados, pos) + 10
+    total = dados[pos]
+    pos += 1
+    for _ in range(total):
+        nome = dados[pos:pos + 15].decode("ascii", "ignore").rstrip(" \x00")
+        sufixo = dados[pos + 15]
+        grupo = dados[pos + 16] & 0x80
+        if nome and sufixo == 0x00 and not grupo:
+            return nome
+        pos += 18
+    return ""
+
+
+def nome_netbios(ip):
+    """Consulta NBSTAT (UDP 137) para o nome de estações Windows ou Samba."""
+    pacote = (os.urandom(2) + b"\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+              + b"\x20" + b"CK" + b"AA" * 15 + b"\x00" + b"\x00\x21" + b"\x00\x01")
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.settimeout(0.6)
+            s.sendto(pacote, (ip, 137))
+            resposta = s.recv(1024)
+    except OSError:
+        return ""
+    try:
+        return _ler_nbstat(resposta)
+    except (IndexError, UnicodeError):
+        return ""
+
+
+def coletar_textos(funcao, ips, limite=4):
+    """Executa funcao(ip) em paralelo, com limite de espera por host."""
+    pool = cf.ThreadPoolExecutor(max_workers=32)
+    futuros = {ip: pool.submit(funcao, ip) for ip in ips}
+    resultados = {}
+    for ip, futuro in futuros.items():
+        try:
+            resultados[ip] = futuro.result(timeout=limite)
+        except cf.TimeoutError:
+            resultados[ip] = ""
+    pool.shutdown(wait=False)
+    return resultados
+
+
+_oui_externo = None
+
+
+def carregar_oui_externo():
+    """Usa a base de fabricantes do nmap ou do sistema, se existir."""
+    global _oui_externo
+    if _oui_externo is not None:
+        return _oui_externo
+    _oui_externo = {}
+    caminhos = []
+    nmap = shutil.which("nmap")
+    if nmap:
+        raiz = os.path.dirname(os.path.dirname(os.path.realpath(nmap)))
+        caminhos.append(os.path.join(raiz, "share", "nmap", "nmap-mac-prefixes"))
+    caminhos += ["/usr/share/nmap/nmap-mac-prefixes",
+                 "/usr/share/hwdata/oui.txt",
+                 "/usr/share/ieee-data/oui.txt"]
+    for caminho in caminhos:
+        try:
+            with open(caminho, encoding="utf-8", errors="ignore") as f:
+                for linha in f:
+                    if "(hex)" in linha:
+                        prefixo, _, nome = linha.partition("(hex)")
+                        prefixo = prefixo.strip().replace("-", "").lower()
+                        if len(prefixo) == 6:
+                            _oui_externo[prefixo] = nome.strip()
+                    else:
+                        partes = linha.split(None, 1)
+                        if len(partes) == 2 and len(partes[0]) == 6:
+                            _oui_externo.setdefault(partes[0].lower(),
+                                                    partes[1].strip())
+            break
+        except OSError:
+            continue
+    return _oui_externo
+
+
+def fabricante(mac):
+    if not mac:
+        return ""
+    prefixo = mac.replace(":", "").replace("-", "").lower()[:6]
+    if prefixo in OUI_EMBUTIDOS:
+        return OUI_EMBUTIDOS[prefixo]
+    return carregar_oui_externo().get(prefixo, "")
+
+
+def sondar_porta(ip, porta):
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(0.8)
+            return s.connect_ex((ip, porta)) == 0
+    except OSError:
+        return False
+
+
+def varredura_portas(ip):
+    with cf.ThreadPoolExecutor(max_workers=48) as pool:
+        resultados = list(pool.map(lambda p: (p, sondar_porta(ip, p)),
+                                   PORTAS_NATIVAS))
+    return [p for p, aberta in resultados if aberta]
+
+
+def nome_servico(porta):
+    try:
+        return socket.getservbyport(porta, "tcp")
+    except OSError:
+        return NOMES_EXTRAS.get(porta, "-")
+
+
+def banner(ip, porta):
+    """Lê o cabeçalho que o serviço envia, ou o campo Server de um HTTP."""
+    try:
+        with socket.create_connection((ip, porta), timeout=1.5) as s:
+            if porta in PORTAS_HTTP:
+                s.sendall(("HEAD / HTTP/1.0\r\nHost: %s\r\n\r\n" % ip).encode())
+                dados = s.recv(2048).decode("latin-1", "ignore")
+                for linha in dados.split("\r\n"):
+                    if linha.lower().startswith("server:"):
+                        return "HTTP " + linha.split(":", 1)[1].strip()
+                return dados.split("\r\n")[0].strip()[:80]
+            if porta in PORTAS_TEXTO:
+                dados = s.recv(256).decode("latin-1", "ignore").strip()
+                return dados.splitlines()[0][:80] if dados else ""
+    except OSError:
+        pass
+    return ""
+
+
+def detalhar_portas(ip):
+    abertas = varredura_portas(ip)
+    with cf.ThreadPoolExecutor(max_workers=16) as pool:
+        textos = list(pool.map(lambda p: banner(ip, p), abertas))
+    return [(p, nome_servico(p), t) for p, t in zip(abertas, textos)]
+
+
+def detalhar_nativo(ip):
+    d = novo_dispositivo(ip)
+    for porta, servico, texto in detalhar_portas(ip):
+        d["portas"].append({"proto": "tcp", "porta": porta, "estado": "open",
+                            "servico": servico, "info": texto})
+    return d
+
+
+def descobrir_nativo(estado, enderecos):
+    vivos = set()
+    with cf.ThreadPoolExecutor(max_workers=64) as pool:
+        futuros = {pool.submit(sondar_host, e): e for e in enderecos}
+        for futuro in cf.as_completed(futuros):
+            if futuro.result():
+                vivos.add(futuros[futuro])
+    time.sleep(1.0)  # tempo para o kernel concluir a resolução ARP
+    arp = tabela_arp()
+    achados = {ip: arp[ip] for ip in enderecos if ip in arp}
+    for ip in vivos:
+        achados.setdefault(ip, "")
+    if estado["ip"] in enderecos:
+        achados[estado["ip"]] = estado["mac"] or achados.get(estado["ip"], "")
+    ips = sorted(achados, key=ipaddress.ip_address)
+    dns = coletar_textos(nome_dns, ips)
+    netbios = coletar_textos(nome_netbios, ips)
+    hosts = []
+    for ip in ips:
+        d = novo_dispositivo(ip)
+        d["mac"] = achados[ip]
+        d["fabricante"] = fabricante(d["mac"])
+        d["dns"] = dns.get(ip, "")
+        d["netbios"] = netbios.get(ip, "")
+        d["proprio"] = ip == estado["ip"]
+        hosts.append(d)
+    return hosts
+
+
+# ---------------------------------------------------------------- nmap
+
+def nmap_xml(args, estado, limite=900):
+    """Roda o nmap pedindo XML na saída. Levanta RuntimeError sem saída."""
+    codigo, saida, erro = executar_root(["nmap"] + args, estado, limite)
+    if not saida.strip():
+        raise RuntimeError(erro.strip() or "nmap não produziu saída")
+    return saida
+
+
+def ler_xml_nmap(xml, meu_ip):
+    inicio = xml.find("<nmaprun")
+    if inicio < 0:
+        raise ET.ParseError("saída do nmap sem XML")
+    raiz = ET.fromstring(xml[inicio:])
+    hosts = []
+    for h in raiz.findall("host"):
+        status = h.find("status")
+        if status is None or status.get("state") != "up":
+            continue
+        ip = None
+        for end in h.findall("address"):
+            if end.get("addrtype") == "ipv4":
+                ip = end.get("addr")
+        if ip is None:
+            continue
+        d = novo_dispositivo(ip)
+        for end in h.findall("address"):
+            if end.get("addrtype") == "mac":
+                d["mac"] = (end.get("addr") or "").lower()
+                d["fabricante"] = end.get("vendor") or fabricante(d["mac"])
+        nome = h.find("hostnames/hostname")
+        if nome is not None:
+            d["dns"] = nome.get("name", "")
+        tempos = h.find("times")
+        if tempos is not None and tempos.get("srtt"):
+            d["latencia"] = int(tempos.get("srtt")) / 1000.0
+        portas = h.find("ports")
+        if portas is not None:
+            for extra in portas.findall("extraports"):
+                contagem = int(extra.get("count", "0") or 0)
+                d["extraports"][extra.get("state", "")] = contagem
+            for p in portas.findall("port"):
+                estado_p = p.find("state")
+                if estado_p is None:
+                    continue
+                sv = p.find("service")
+                servico, info = "", ""
+                if sv is not None:
+                    servico = sv.get("name", "") or ""
+                    info = " ".join(x for x in (sv.get("product"),
+                                                sv.get("version"),
+                                                sv.get("extrainfo")) if x)
+                d["portas"].append({"proto": p.get("protocol", "tcp"),
+                                    "porta": int(p.get("portid", "0")),
+                                    "estado": estado_p.get("state", ""),
+                                    "servico": servico, "info": info})
+        for om in h.findall("os/osmatch"):
+            d["os"].append((om.get("name", ""), int(om.get("accuracy", "0") or 0)))
+        d["proprio"] = ip == meu_ip
+        hosts.append(d)
+    return sorted(hosts, key=lambda x: ipaddress.ip_address(x["ip"]))
+
+
+def descobrir_hosts(estado, alvos):
+    """Descoberta com nmap -sn; sem nmap, usa a varredura nativa."""
+    if shutil.which("nmap"):
+        try:
+            xml = nmap_xml(["-sn", "-T4", "--max-retries", "2", "-oX", "-"] + alvos,
+                           estado)
+            hosts = ler_xml_nmap(xml, estado["ip"])
+            nomes = coletar_textos(nome_netbios, [d["ip"] for d in hosts])
+            for d in hosts:
+                d["netbios"] = nomes.get(d["ip"], "")
+            return hosts, xml
+        except (RuntimeError, ET.ParseError) as erro:
+            print("  Aviso: o nmap falhou (%s). Usando a varredura nativa." % erro)
+    return descobrir_nativo(estado, enderecos_de(alvos)), None
+
+
+def detalhar_host(ip, estado, topo, base=None):
+    """Portas, serviços e, com root, o sistema operacional."""
+    xml = None
+    if shutil.which("nmap"):
+        try:
+            args = ["-Pn", "-sV", "-T4", "--top-ports", str(topo),
+                    "--host-timeout", "900s", "-oX", "-"]
+            if privilegiado(estado):
+                args.insert(0, "-O")
+            xml = nmap_xml(args + [ip], estado, limite=1200)
+            encontrados = ler_xml_nmap(xml, estado["ip"])
+            d = encontrados[0] if encontrados else novo_dispositivo(ip)
+        except (RuntimeError, ET.ParseError) as erro:
+            print("  Aviso: o nmap falhou (%s). Usando a varredura nativa." % erro)
+            xml = None
+            d = detalhar_nativo(ip)
+    else:
+        d = detalhar_nativo(ip)
+    if base is not None:
+        for campo in ("mac", "fabricante", "dns", "netbios"):
+            if not d[campo]:
+                d[campo] = base[campo]
+        if d["latencia"] is None:
+            d["latencia"] = base["latencia"]
+    if not d["netbios"]:
+        d["netbios"] = nome_netbios(ip)
+    d["proprio"] = ip == estado["ip"]
+    return d, xml
+
+
+# ---------------------------------------------------------------- exibição
+
+def linhas_tabela(hosts):
+    if not hosts:
+        return ["  Nenhum dispositivo respondeu nesta faixa."]
+    linhas = ["  %-15s %-17s %-22s %-11s %s"
+              % ("IP", "MAC", "FABRICANTE", "LATÊNCIA", "NOME")]
+    for d in hosts:
+        nome = d["netbios"] or d["dns"] or "-"
+        if d["proprio"]:
+            nome += "  (este computador)"
+        lat = ("%.1f ms" % d["latencia"]) if d["latencia"] is not None else "-"
+        linhas.append("  %-15s %-17s %-22s %-11s %s" % (
+            d["ip"], d["mac"] or "-", (d["fabricante"] or "-")[:22], lat, nome))
+    linhas.append("")
+    linhas.append("  %d dispositivo(s) ativo(s)." % len(hosts))
+    return linhas
+
+
+def linhas_detalhe(d):
+    linhas = ["  Dispositivo " + d["ip"]
+              + ("  (este computador)" if d["proprio"] else "")]
+    linhas.append("    MAC:           " + (d["mac"] or "-"))
+    linhas.append("    Fabricante:    " + (d["fabricante"] or "-"))
+    linhas.append("    Nome DNS:      " + (d["dns"] or "-"))
+    linhas.append("    Nome NetBIOS:  " + (d["netbios"] or "-"))
+    if d["latencia"] is not None:
+        linhas.append("    Latência:      %.1f ms" % d["latencia"])
+    if d["os"]:
+        linhas.append("    Sistema provável:")
+        for nome, precisao in d["os"][:3]:
+            linhas.append("      %s (precisão %d%%)" % (nome, precisao))
+    if d["portas"]:
+        linhas.append("")
+        linhas.append("    PORTA         ESTADO        SERVIÇO         VERSÃO")
+        for p in sorted(d["portas"], key=lambda x: x["porta"]):
+            linha = "    %-13s %-13s %-15s %s" % (
+                "%d/%s" % (p["porta"], p["proto"]),
+                ESTADOS.get(p["estado"], p["estado"]),
+                p["servico"] or "-", p["info"])
+            linhas.append(linha.rstrip())
+    else:
+        linhas.append("    Nenhuma porta encontrada.")
+    if d["extraports"]:
+        resumo = ", ".join("%d %s" % (n, ESTADOS_PLURAL.get(e, e))
+                           for e, n in d["extraports"].items())
+        linhas.append("    Não mostradas: " + resumo)
+    for p in d["portas"]:
+        if p["estado"] == "open" and p["porta"] in AVISOS:
+            linhas.append("    Aviso: %s (porta %d)" % (AVISOS[p["porta"]], p["porta"]))
+    return linhas
+
+
+def texto_sinal(r):
+    return r["sinal_txt"] if "sinal_txt" in r else formatar_sinal(r["sinal"])
+
+
+def linhas_wifi(redes, fonte):
+    if not redes:
+        return ["  Nenhuma rede Wi-Fi visível."]
+    ordenadas = sorted(redes, reverse=True,
+                       key=lambda r: r["sinal"] if r["sinal"] is not None else -10 ** 6)
+    formato = "  %-6s %-17s %-7s %-10s %-9s %-14s %s"
+    linhas = [formato % ("EM USO", "BSSID", "CANAL", "FAIXA", "SINAL",
+                         "SEGURANÇA", "SSID")]
+    for r in ordenadas:
+        linhas.append(formato % ("*" if r["em_uso"] else "", r["bssid"] or "-",
+                                 r["canal"] or "-", faixa_de_freq(r["freq"]),
+                                 texto_sinal(r), r["seguranca"] or "-",
+                                 r["ssid"] or "(oculta)"))
+    linhas.append("")
+    linhas.append("  %d rede(s) encontrada(s) via %s." % (len(redes), fonte))
+    if fonte.startswith("iwd"):
+        linhas.append("  Pelo iwd, BSSID e canal não aparecem; o sinal vem em estrelas.")
+    return linhas
+
+
+def linhas_conexao(info):
+    linhas = ["  Conexão atual", ""]
+    linhas.append("    Interface:        %s%s" % (info["iface"] or "-",
+                                                   " (Wi-Fi)" if info["wifi"] else ""))
+    wifi = dados_wifi(info)
+    if wifi:
+        freq_txt = ("%d MHz" % wifi["freq"]) if wifi["freq"] else "-"
+        linhas.append("    Rede (SSID):      " + (wifi["ssid"] or "-"))
+        linhas.append("    BSSID do AP:      " + (wifi["bssid"] or "-"))
+        linhas.append("    Canal / faixa:    %s / %s"
+                      % (wifi["canal"] or "-", faixa_de_freq(wifi["freq"])))
+        linhas.append("    Frequência:       " + freq_txt)
+        linhas.append("    Sinal:            " + texto_sinal(wifi))
+        linhas.append("    Segurança:        " + (wifi["seguranca"] or "-"))
+        linhas.append("    Taxa:             " + (wifi["taxa"] or "-"))
+    linhas.append("    MAC deste PC:     " + (info["mac"] or "-"))
+    linhas.append("    IP local:         " + (info["cidr"] or "-"))
+    linhas.append("    MTU:              " + (info["mtu"] or "-"))
+    linhas.append("    Nome do PC:       " + socket.gethostname())
+    gw = info["gateway"]
+    linhas.append("    Gateway:          " + (gw or "-"))
+    if gw:
+        lat = medir_latencia(gw)
+        mac_gw = tabela_arp().get(gw, "")
+        fab_gw = fabricante(mac_gw)
+        if mac_gw:
+            texto_mac = mac_gw + (("  (" + fab_gw + ")") if fab_gw else "")
+        else:
+            texto_mac = "-"
+        if lat is not None:
+            texto_lat = "%.1f ms" % lat
+        elif not shutil.which("ping"):
+            texto_lat = "ping não instalado"
+        else:
+            texto_lat = "sem resposta ao ping"
+        linhas.append("    MAC do gateway:   " + texto_mac)
+        linhas.append("    Latência gateway: " + texto_lat)
+    linhas.append("    DNS:              " + (", ".join(info["dns"]) or "-"))
+    if info["dhcp"]:
+        linhas.append("    DHCP:")
+        linhas.extend("      " + item for item in info["dhcp"])
+    return linhas
+
+
+# ---------------------------------------------------------------- autorização e alvo
+
+def autorizar(estado, alvos):
+    """Pede autorização antes de qualquer varredura que envia pacotes."""
+    if not all(eh_privado(a) for a in alvos):
+        print("  Varredura ativa só é feita em faixas privadas "
+              "(10.x, 172.16-31.x, 192.168.x).")
+        return False
+    print()
+    print("  A varredura ativa envia pacotes para os dispositivos de "
+          + resumo_alvos(alvos) + ".")
+    print("  Use somente em redes que você administra ou em que tem autorização.")
+    resposta = input("  Você tem autorização para analisar esta rede? [s/N] ")
+    if resposta.strip().lower() not in ("s", "sim"):
+        print("  Operação cancelada.")
+        return False
+    if shutil.which("nmap"):
+        pedir_sudo(estado)
+    return True
+
+
+def escolher_ip(estado):
+    hosts = estado["ultimos"]
+    if hosts:
+        for i, d in enumerate(hosts, 1):
+            print("  %2d  %-15s %s" % (i, d["ip"], d["fabricante"] or d["dns"] or ""))
+    entrada = input("  Número da lista ou IP: ").strip()
+    if entrada.isdigit() and hosts:
+        n = int(entrada)
+        if 1 <= n <= len(hosts):
+            return hosts[n - 1]["ip"]
+        print("  Número fora da lista.")
+        return None
+    try:
+        ip = str(ipaddress.IPv4Address(entrada))
+    except ValueError:
+        print("  Entrada inválida.")
+        return None
+    if ip not in estado["conjunto"]:
+        print("  Esse IP está fora da faixa analisada ("
+              + resumo_alvos(estado["alvos"]) + ").")
+        return None
+    return ip
+
+
+# ---------------------------------------------------------------- opções
+
+def opcao_descoberta(estado):
+    if not autorizar(estado, estado["alvos"]):
+        return
+    print("  Varrendo " + resumo_alvos(estado["alvos"]) + "...")
+    hosts, _ = descobrir_hosts(estado, estado["alvos"])
+    estado["ultimos"] = hosts
+    print()
+    mostrar(linhas_tabela(hosts))
+    if shutil.which("nmap") and not privilegiado(estado):
+        print("  Sem root, o nmap só enxerga o MAC de quem já está no cache ARP.")
+        print("  Para a lista completa, reinicie a ferramenta e autorize o sudo.")
+
+
+def opcao_detalhar(estado):
+    if not autorizar(estado, estado["alvos"]):
+        return
+    ip = escolher_ip(estado)
+    if ip is None:
+        return
+    base = next((d for d in estado["ultimos"] if d["ip"] == ip), None)
+    extra = " e sistema operacional" if privilegiado(estado) else ""
+    print("  Analisando %s: portas, serviços%s..." % (ip, extra))
+    d, _ = detalhar_host(ip, estado, TOP_PORTAS_DET, base)
+    print()
+    mostrar(linhas_detalhe(d))
+
+
+def opcao_conexao(estado):
+    info = rede_local()
+    mostrar(linhas_conexao(info))
+
+
+def opcao_wifi(estado):
+    ifaces = interfaces_wifi()
+    fonte, redes, diagnostico = listar_wifi(estado, ifaces)
+    print()
+    if fonte is None:
+        print("  Não consegui listar as redes Wi-Fi.")
+        if not ifaces:
+            print("    Nenhuma interface Wi-Fi foi encontrada nesta máquina.")
+        for linha in dict.fromkeys(diagnostico):
+            print("    " + linha)
+        print("    Com NetworkManager, confira: systemctl status NetworkManager")
+        print("    Com iwd, confira: systemctl status iwd")
+        return
+    mostrar(linhas_wifi(redes, fonte))
+
+
+def opcao_relatorio(estado):
+    if not autorizar(estado, estado["alvos"]):
+        return
+    hosts, xml_desc = descobrir_hosts(estado, estado["alvos"])
+    estado["ultimos"] = hosts
+    detalhes, xmls = [], {}
+    for i, base in enumerate(hosts, 1):
+        print("  Analisando %d de %d: %s" % (i, len(hosts), base["ip"]))
+        d, xml = detalhar_host(base["ip"], estado, TOP_PORTAS_REL, base)
+        detalhes.append(d)
+        if xml:
+            xmls[base["ip"]] = xml
+    caminho = salvar_relatorio(estado["alvos"], hosts, detalhes, xml_desc, xmls)
+    print()
+    mostrar(linhas_tabela(hosts))
+    print("  Relatório salvo em: " + caminho)
+
+
+def opcao_alvo(estado):
+    entrada = input("  Alvo (CIDR, IP, intervalo 10.0.0.10-50 ou nome; "
+                    "use espaço para vários): ")
+    try:
+        alvos, total = parse_alvos(entrada)
+    except ValueError as erro:
+        print("  Alvo inválido: " + str(erro))
+        return
+    estado["alvos"] = alvos
+    estado["enderecos"] = enderecos_de(alvos)
+    estado["conjunto"] = set(estado["enderecos"])
+    estado["ultimos"] = []
+    print("  Alvo definido: %s (%d endereço%s)."
+          % (resumo_alvos(alvos), total, "" if total == 1 else "s"))
+
+
+def opcao_ficha(estado):
+    info = rede_local()
+    if not info["cidr"]:
+        print("  Nenhuma rede IPv4 conectada.")
+        return
+    mostrar(linhas_conexao(info))
+    alvos_locais = alvo_da_rede(info)
+    if not autorizar(estado, alvos_locais):
+        return
+    print("  Descobrindo os dispositivos da rede conectada...")
+    hosts, _ = descobrir_hosts(estado, alvos_locais)
+    print()
+    mostrar(linhas_tabela(hosts))
+    gw = info["gateway"]
+    if gw:
+        base = next((d for d in hosts if d["ip"] == gw), None)
+        print()
+        print("  Analisando o roteador " + gw + "...")
+        d, _ = detalhar_host(gw, estado, TOP_PORTAS_DET, base)
+        print()
+        mostrar(linhas_detalhe(d))
+
+
+def salvar_relatorio(alvos, hosts, detalhes, xml_desc, xmls):
+    agora = datetime.datetime.now()
+    pasta = os.path.join(os.path.expanduser("~"), "nmag-relatorios",
+                         "relatorio-" + agora.strftime("%Y%m%d-%H%M%S"))
+    os.makedirs(pasta, exist_ok=True)
+    linhas = ["Nmag beta v" + VERSAO + " - relatório",
+              "Alvo: " + ", ".join(alvos),
+              "Gerado em: " + agora.strftime("%Y-%m-%d %H:%M:%S"), ""]
+    linhas += linhas_tabela(hosts) + [""]
+    for d in detalhes:
+        linhas += linhas_detalhe(d) + [""]
+    caminho = os.path.join(pasta, "relatorio.txt")
+    with open(caminho, "w", encoding="utf-8") as f:
+        f.write("\n".join(linhas) + "\n")
+    if xml_desc:
+        with open(os.path.join(pasta, "descoberta.xml"), "w", encoding="utf-8") as f:
+            f.write(xml_desc)
+    for ip, xml in xmls.items():
+        with open(os.path.join(pasta, "detalhe-%s.xml" % ip), "w",
+                  encoding="utf-8") as f:
+            f.write(xml)
+    return caminho
+
+
+def ajuda():
+    print("Nmag beta v" + VERSAO + " - levantamento de informações de redes locais")
+    print()
+    print("Uso:")
+    print("  nmag            abre o menu interativo")
+    print("  nmag --logo     mostra somente a logo")
+    print("  nmag --ajuda    mostra esta ajuda")
+    print()
+    print("Opções:")
+    print("  1  Descoberta: quem está ativo na faixa (como nmap -sn).")
+    print("  2  Detalhe de um host: portas, serviços, versões e SO (como nmap -sV -O).")
+    print("  3  Conexão atual: interface, IP, gateway, DNS, DHCP e latência.")
+    print("  4  Redes Wi-Fi visíveis (nmcli, iwd ou iw), com nova varredura.")
+    print("  5  Relatório em ~/nmag-relatorios/, com XML do nmap.")
+    print("  6  Troca o alvo: CIDR, IP, intervalo (10.0.0.10-50) ou nome, até 1024 endereços.")
+    print("  7  Ficha completa da rede conectada: Wi-Fi, IP, roteador e dispositivos.")
+    print()
+    print("Motor:")
+    print("  Com o nmap instalado, a descoberta, as portas, as versões e a detecção de SO")
+    print("  vêm do nmap. Sem ele, a varredura nativa faz bem menos. Detecção de SO e")
+    print("  varredura SYN exigem root: quando você autoriza, o sudo é usado sob demanda.")
+    print("  Os scripts de exploração do nmap não são usados.")
+    print()
+    print("Segurança:")
+    print("  - Varreduras que enviam pacotes aos dispositivos pedem autorização antes.")
+    print("  - Faixas públicas da internet não são varridas.")
+    print("  - Não tenta invadir redes, quebrar senhas nem se conectar a redes.")
+    print("  - Senhas de Wi-Fi não são coletadas nem exibidas.")
+
+
+def mostrar_menu(estado):
+    motor = ("nmap " + estado["versao_nmap"]) if estado["versao_nmap"] else "varredura nativa"
+    print()
+    print("  Faixa analisada: %s   |   IP local: %s   |   motor: %s"
+          % (resumo_alvos(estado["alvos"]), estado["ip"] or "-", motor))
+    print()
+    for codigo, texto, tipo in MENU:
+        marca = ("[" + tipo + "]") if tipo else ""
+        print(("  %s  %-44s %s" % (codigo, texto, marca)).rstrip())
+    print()
+
+
+ACOES = {
+    "1": opcao_descoberta,
+    "2": opcao_detalhar,
+    "3": opcao_conexao,
+    "4": opcao_wifi,
+    "5": opcao_relatorio,
+    "6": opcao_alvo,
+    "7": opcao_ficha,
+}
+
+
+def principal(argv):
+    if "-h" in argv or "--ajuda" in argv:
+        ajuda()
+        return 0
+    if "--versao" in argv:
+        print(VERSAO)
+        return 0
+    mostrar_logo()
+    if "--logo" in argv:
+        return 0
+    info = rede_local()
+    if not info["cidr"]:
+        print("  Nenhuma rede IPv4 detectada. Conecte-se a uma rede e tente de novo.")
+        return 1
+    alvos = alvo_da_rede(info)
+    rede_if = ipaddress.ip_interface(info["cidr"]).network
+    if alvos[0] != str(rede_if):
+        print("  Rede maior que /22: a faixa padrão foi reduzida para %s." % alvos[0])
+        print("  Use a opção 6 para escolher outra faixa.")
+    enderecos = enderecos_de(alvos)
+    estado = {"info": info, "ip": info["ip"], "mac": info["mac"],
+              "alvos": alvos, "enderecos": enderecos,
+              "conjunto": set(enderecos), "ultimos": [], "sudo": None,
+              "versao_nmap": versao_nmap()}
+    try:
+        while True:
+            mostrar_menu(estado)
+            opcao = input("  nmag> ").strip()
+            if opcao == "0":
+                return 0
+            acao = ACOES.get(opcao)
+            if acao is None:
+                print("  Opção inválida.")
+                continue
+            try:
+                acao(estado)
+            except (EOFError, KeyboardInterrupt):
+                raise
+            except Exception as erro:
+                print("  Erro: %s" % erro)
+    except EOFError:
+        print()
+        return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(principal(sys.argv[1:]))
+    except KeyboardInterrupt:
+        print()
+        sys.exit(130)
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(0)
